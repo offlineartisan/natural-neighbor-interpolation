@@ -77,10 +77,13 @@ struct VoxelNearest {
 static void compute_nearest_slice(
         std::size_t i_begin,
         std::size_t i_end,
+        std::size_t ni,
         std::size_t nj,
         std::size_t nk,
         const kdtree::kdtree<double> *tree,
         VoxelNearest *nearest_grid) {
+    const long max_radius = static_cast<long>(std::max(ni, std::max(nj, nk)));
+    const double max_radius_d = static_cast<double>(max_radius);
     for (std::size_t i = i_begin; i < i_end; ++i) {
         const double di = static_cast<double>(i);
         for (std::size_t j = 0; j < nj; ++j) {
@@ -88,7 +91,10 @@ static void compute_nearest_slice(
             const std::size_t row_base = nj * nk * i + nk * j;
             for (std::size_t k = 0; k < nk; ++k) {
                 const auto nearest = tree->nearest_iterative(Point(di, dj, static_cast<double>(k)));
-                const long radius = static_cast<long>(std::ceil(std::sqrt(nearest.distance)));
+                const double r_d = std::ceil(std::sqrt(nearest.distance));
+                const long radius = (r_d >= max_radius_d)
+                        ? max_radius
+                        : (r_d > 0.0 ? static_cast<long>(r_d) : 0L);
                 nearest_grid[row_base + k] = VoxelNearest {nearest.value, nearest.distance, radius};
             }
         }
@@ -180,13 +186,15 @@ static void scatter_region(
                             if (k_start > k_end) {
                                 continue;
                             }
-                        } else {
-                            // dist_ij == 0.0 and distance_sq == 0.0: only k_roi == k contributes.
+                        } else if (dist_ij == 0.0) {
+                            // dist_ij == 0.0 and distance_sq <= 0.0 (or NaN): only k_roi == k contributes.
                             if (kl < k_roi_min || kl > k_roi_max) {
                                 continue;
                             }
                             k_start = kl;
                             k_end = kl;
+                        } else {
+                            continue;
                         }
 
                         const std::size_t row_base = indice_i_component + nk * static_cast<std::size_t>(j_roi);
@@ -268,7 +276,7 @@ static PyObject* cnaturalneighbor_griddata(PyObject* self, PyObject* args) {
 
     const std::size_t num_threads = 8;
     if (total_voxels <= 4096) {
-        compute_nearest_slice(0, ni, nj, nk, &tree, nearest_grid.data());
+        compute_nearest_slice(0, ni, ni, nj, nk, &tree, nearest_grid.data());
         scatter_region(
                 0, static_cast<long>(ni) - 1,
                 0, static_cast<long>(nj) - 1,
@@ -284,7 +292,7 @@ static PyObject* cnaturalneighbor_griddata(PyObject* self, PyObject* args) {
             const std::size_t i_end = (ni * (t + 1)) / active_nearest_threads;
             threads.push_back(std::thread(
                     &compute_nearest_slice,
-                    i_begin, i_end, nj, nk, &tree, nearest_grid.data()));
+                    i_begin, i_end, ni, nj, nk, &tree, nearest_grid.data()));
         }
         for (auto& th : threads) {
             th.join();

@@ -125,3 +125,36 @@ TEST(KdtreeTest, TestCube) {
     double average_of_all_values = 4.5;
     EXPECT_DOUBLE_EQ(query_tree(tree_data, {0.5, 0.5, 0.5}).value, average_of_all_values);
 }
+
+TEST(KdtreeTest, TestTieAveragingNoOverflow) {
+    const double big = 1e308;
+    const TreeData tree_data {
+        {0, 0, 0, big},
+        {2, 0, 0, big},
+        {1, 1, 0, big},
+    };
+    QueryResult result = query_tree(tree_data, {1, 0, 0});
+    EXPECT_DOUBLE_EQ(1.0, result.distance);
+    EXPECT_DOUBLE_EQ(big, result.value);
+}
+
+TEST(KdtreeTest, TestInfiniteDistanceMatchesMaxSentinel) {
+    const TreeData tree_data {
+        {1e200, 0, 0, 10.0},
+        {2e200, 0, 0, 20.0},
+    };
+    QueryResult result = query_tree(tree_data, {0, 0, 0});
+    EXPECT_DOUBLE_EQ(std::numeric_limits<double>::max(), result.distance);
+    EXPECT_DOUBLE_EQ(20.0, result.value);
+}
+
+TEST(KdtreeTest, TestFiniteNeighborBeatsNonFiniteRoot) {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const TreeData tree_data {
+        {0, 0, 0, 1.0},
+        {nan, 0, 0, 2.0},
+    };
+    QueryResult result = query_tree(tree_data, {0, 0, 0});
+    EXPECT_DOUBLE_EQ(0.0, result.distance);
+    EXPECT_DOUBLE_EQ(1.0, result.value);
+}

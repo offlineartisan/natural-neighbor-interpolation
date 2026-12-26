@@ -39,9 +39,8 @@ public:
             throw std::exception {};
         }
 
-        double best_dist = std::numeric_limits<double>::infinity();
-        double value_sum = 0.0;
-        std::size_t num_contributions = 0;
+        QueryResult best {m_tree[0].data, std::numeric_limits<double>::max()};
+        double num_contributions = 1.0;
 
         struct StackEntry {
             double dist_sq;
@@ -58,13 +57,14 @@ public:
             while (cur_idx >= 0) {
                 const FlatNode &node = m_tree[static_cast<std::size_t>(cur_idx)];
                 const double d = query.comparable_distance(node.split);
-                if (d < best_dist || num_contributions == 0) {
-                    best_dist = d;
-                    value_sum = node.data;
-                    num_contributions = 1;
-                } else if (d == best_dist) {
-                    value_sum += node.data;
-                    ++num_contributions;
+                if (d < best.distance) {
+                    num_contributions = 1.0;
+                    best.value = node.data;
+                    best.distance = d;
+                } else if (d == best.distance) {
+                    num_contributions += 1.0;
+                    best.value = best.value * ((num_contributions - 1.0) / num_contributions) +
+                            node.data / num_contributions;
                 }
 
                 const double dx = query[node.axis] - node.split[node.axis];
@@ -73,7 +73,7 @@ public:
 
                 if (far_idx >= 0) {
                     const double dx2 = dx * dx;
-                    if (dx2 <= best_dist) {
+                    if (!(dx2 > best.distance)) {
                         if (sp < 128) {
                             fixed_stack[sp++] = StackEntry {dx2, far_idx};
                         } else {
@@ -87,12 +87,12 @@ public:
             if (!overflow_stack.empty()) {
                 StackEntry top = overflow_stack.back();
                 overflow_stack.pop_back();
-                if (top.dist_sq <= best_dist) {
+                if (!(top.dist_sq > best.distance)) {
                     cur_idx = top.node_idx;
                 }
             } else if (sp > 0) {
                 StackEntry top = fixed_stack[--sp];
-                if (top.dist_sq <= best_dist) {
+                if (!(top.dist_sq > best.distance)) {
                     cur_idx = top.node_idx;
                 }
             } else {
@@ -100,10 +100,7 @@ public:
             }
         }
 
-        const double best_val = (num_contributions == 1)
-                ? value_sum
-                : value_sum / static_cast<double>(num_contributions);
-        return QueryResult {best_val, best_dist};
+        return best;
     }
 
 private:

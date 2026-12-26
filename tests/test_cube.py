@@ -107,3 +107,32 @@ def test_cube_symmetrical(num_points):
     assert_allclose(quadrant_1, quadrant_2, rtol=0, atol=1e-9)
     assert_allclose(quadrant_1, quadrant_3, rtol=0, atol=1e-9)
     assert_allclose(quadrant_1, quadrant_4, rtol=0, atol=1e-9)
+
+
+def test_interp_large_grid_multithreaded_constant():
+    known_points = known_cube()
+    known_values = np.ones((8,)) * 3.5
+    # 20^3 = 8000 voxels exercises the multithreaded (> 4096) path.
+    interp_grid_ranges = [
+        [0, 1, 20j],
+        [0, 1, 20j],
+        [0, 1, 20j],
+    ]
+    actual = griddata(known_points, known_values, interp_grid_ranges)
+    assert_allclose(actual, np.full((20, 20, 20), 3.5), rtol=0, atol=1e-9)
+
+
+def test_interp_distant_points_no_radius_overflow():
+    known_points = np.array([
+        [1e200, 0.0, 0.0],
+        [2e200, 0.0, 0.0],
+    ], dtype=np.float64)
+    known_values = np.array([10.0, 20.0], dtype=np.float64)
+    interp_grid_ranges = [
+        [0, 3, 4j],
+        [0, 3, 4j],
+        [0, 3, 4j],
+    ]
+    actual = griddata(known_points, known_values, interp_grid_ranges)
+    assert np.all(np.isfinite(actual))
+    assert_allclose(actual, np.full((4, 4, 4), 20.0), rtol=0, atol=0)
