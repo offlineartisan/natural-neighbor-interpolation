@@ -68,83 +68,165 @@ MOD_INIT(cnaturalneighbor) {
     return MOD_SUCCESS_VAL(m);
 }
 
-inline long clamp(long val, long min, long max) {
-    return std::min(max, std::max(min, val));
+struct VoxelNearest {
+    double value;
+    double distance;
+    long roi_radius;
+};
+
+static void compute_nearest_slice(
+        std::size_t i_begin,
+        std::size_t i_end,
+        std::size_t nj,
+        std::size_t nk,
+        const kdtree::kdtree<double> *tree,
+        VoxelNearest *nearest_grid) {
+    for (std::size_t i = i_begin; i < i_end; ++i) {
+        const double di = static_cast<double>(i);
+        for (std::size_t j = 0; j < nj; ++j) {
+            const double dj = static_cast<double>(j);
+            const std::size_t row_base = nj * nk * i + nk * j;
+            for (std::size_t k = 0; k < nk; ++k) {
+                const auto nearest = tree->nearest_iterative(Point(di, dj, static_cast<double>(k)));
+                const long radius = static_cast<long>(std::ceil(std::sqrt(nearest.distance)));
+                nearest_grid[row_base + k] = VoxelNearest {nearest.value, nearest.distance, radius};
+            }
+        }
+    }
 }
 
-
-void inner_loop(
-        int thread_number,
+static void scatter_region(
+        long i_lo, long i_hi,
+        long j_lo, long j_hi,
+        long k_lo, long k_hi,
         std::size_t ni,
         std::size_t nj,
         std::size_t nk,
-        kdtree::kdtree<double> *tree,
-        double* interp_values_ptr,
+        const VoxelNearest *nearest_grid,
+        double *interp_values_ptr,
         unsigned long *contribution_counter) {
+    if (i_lo > i_hi || j_lo > j_hi || k_lo > k_hi) {
+        return;
+    }
 
-    for (std::size_t i = 0; i < ni; i++) {
-        for (std::size_t j = 0; j < nj; j++) {
-            for (std::size_t k = 0; k < nk; k++) {
-                auto query_point = Point(i, j, k);
-                auto nearest_known_point = tree->nearest_iterative(query_point);
+    const std::size_t stride_i = nj * nk;
 
-                double distance_sq_query_to_known = nearest_known_point.distance;
-                int roi_radius = ceil(sqrt(distance_sq_query_to_known));
+    for (std::size_t i = 0; i < ni; ++i) {
+        const long il = static_cast<long>(i);
+        for (std::size_t j = 0; j < nj; ++j) {
+            const long jl = static_cast<long>(j);
+            const VoxelNearest *nearest_row = nearest_grid + stride_i * i + nk * j;
+            for (std::size_t k = 0; k < nk; ++k) {
+                const VoxelNearest &vn = nearest_row[k];
+                const long roi_radius = vn.roi_radius;
 
-                // TODO: ask the programming gods for forgiveness, and then
-                // refactor this; this threading model only makes sense for
-                // very specific input shapes
-                std::size_t i_roi_min, i_roi_max;
-                std::size_t i_middle = floor(ni/2);
-                if ((thread_number >> 0) % 2) {
-                    i_roi_min = clamp(i - roi_radius, 0, i_middle);
-                    i_roi_max = clamp(i + roi_radius, 0, i_middle);
-                } else {
-                    i_roi_min = clamp(i - roi_radius, i_middle + 1, ni - 1);
-                    i_roi_max = clamp(i + roi_radius, i_middle + 1, ni - 1);
+                const long i_roi_min = std::max(i_lo, il - roi_radius);
+                const long i_roi_max = std::min(i_hi, il + roi_radius);
+                if (i_roi_min > i_roi_max) {
+                    continue;
                 }
 
-                std::size_t j_roi_min, j_roi_max;
-                std::size_t j_middle = floor(nj/2);
-                if ((thread_number >> 1) % 2) {
-                    j_roi_min = clamp(j - roi_radius, 0, j_middle);
-                    j_roi_max = clamp(j + roi_radius, 0, j_middle);
-                } else {
-                    j_roi_min = clamp(j - roi_radius, j_middle + 1, nj - 1);
-                    j_roi_max = clamp(j + roi_radius, j_middle + 1, nj - 1);
+                const long j_roi_min = std::max(j_lo, jl - roi_radius);
+                const long j_roi_max = std::min(j_hi, jl + roi_radius);
+                if (j_roi_min > j_roi_max) {
+                    continue;
                 }
 
-                std::size_t k_roi_min, k_roi_max;
-                std::size_t k_middle = floor(nk/2);
-                if ((thread_number >> 2) % 2) {
-                    k_roi_min = clamp(k - roi_radius, 0, k_middle);
-                    k_roi_max = clamp(k + roi_radius, 0, k_middle);
-                } else {
-                    k_roi_min = clamp(k - roi_radius, k_middle + 1, nk - 1);
-                    k_roi_max = clamp(k + roi_radius, k_middle + 1, nk - 1);
+                const long kl = static_cast<long>(k);
+                const long k_roi_min = std::max(k_lo, kl - roi_radius);
+                const long k_roi_max = std::min(k_hi, kl + roi_radius);
+                if (k_roi_min > k_roi_max) {
+                    continue;
                 }
 
-                for (std::size_t i_roi = i_roi_min; i_roi <= i_roi_max; i_roi++) {
-                    double deltai_2 = (i - i_roi)*(i - i_roi);
-                    std::size_t indice_i_component = nj*nk*i_roi;
-                    for (std::size_t j_roi = j_roi_min; j_roi <= j_roi_max; j_roi++) {
-                        double deltaj_2 = (j - j_roi)*(j - j_roi);
-                        std::size_t indice_j_component = nk*j_roi;
-                        for (std::size_t k_roi = k_roi_min; k_roi <= k_roi_max; k_roi++) {
-                            double deltak_2 = (k - k_roi)*(k - k_roi);
-                            double distance_sq_roi_to_known = deltai_2 + deltaj_2 + deltak_2;
+                const double distance_sq = vn.distance;
+                const double val = vn.value;
+                const long d_lo = std::abs(kl - k_roi_min);
+                const long d_hi = std::abs(k_roi_max - kl);
+                const long k_limit = std::max(d_lo, d_hi);
+                const double k_limit_sq = static_cast<double>(k_limit) * static_cast<double>(k_limit);
 
-                            if (distance_sq_roi_to_known == 0 || distance_sq_roi_to_known < distance_sq_query_to_known) {
-                                std::size_t indice = indice_i_component + indice_j_component + k_roi;
-                                interp_values_ptr[indice] += nearest_known_point.value;
-                                contribution_counter[indice] += 1;
+                for (long i_roi = i_roi_min; i_roi <= i_roi_max; ++i_roi) {
+                    const double di = static_cast<double>(il - i_roi);
+                    const double deltai_2 = di * di;
+                    if (deltai_2 > 0.0 && deltai_2 >= distance_sq) {
+                        continue;
+                    }
+                    const std::size_t indice_i_component = stride_i * static_cast<std::size_t>(i_roi);
+
+                    for (long j_roi = j_roi_min; j_roi <= j_roi_max; ++j_roi) {
+                        const double dj = static_cast<double>(jl - j_roi);
+                        const double dist_ij = deltai_2 + dj * dj;
+                        if (dist_ij > 0.0 && dist_ij >= distance_sq) {
+                            continue;
+                        }
+
+                        long k_start;
+                        long k_end;
+                        if (dist_ij + k_limit_sq < distance_sq) {
+                            k_start = k_roi_min;
+                            k_end = k_roi_max;
+                        } else if (dist_ij < distance_sq) {
+                            const double rem = distance_sq - dist_ij;
+                            long dk_max = static_cast<long>(std::sqrt(rem));
+                            while (dk_max > 0 && dist_ij + static_cast<double>(dk_max) * static_cast<double>(dk_max) >= distance_sq) {
+                                --dk_max;
                             }
+                            while (dist_ij + static_cast<double>(dk_max + 1) * static_cast<double>(dk_max + 1) < distance_sq) {
+                                ++dk_max;
+                            }
+                            k_start = std::max(k_roi_min, kl - dk_max);
+                            k_end = std::min(k_roi_max, kl + dk_max);
+                            if (k_start > k_end) {
+                                continue;
+                            }
+                        } else {
+                            // dist_ij == 0.0 and distance_sq == 0.0: only k_roi == k contributes.
+                            if (kl < k_roi_min || kl > k_roi_max) {
+                                continue;
+                            }
+                            k_start = kl;
+                            k_end = kl;
+                        }
+
+                        const std::size_t row_base = indice_i_component + nk * static_cast<std::size_t>(j_roi);
+                        double *val_row = interp_values_ptr + row_base;
+                        unsigned long *cnt_row = contribution_counter + row_base;
+                        for (long k_roi = k_start; k_roi <= k_end; ++k_roi) {
+                            val_row[k_roi] += val;
+                            cnt_row[k_roi] += 1;
                         }
                     }
                 }
             }
         }
     }
+}
+
+void inner_loop(
+        int thread_number,
+        std::size_t ni,
+        std::size_t nj,
+        std::size_t nk,
+        const VoxelNearest *nearest_grid,
+        double* interp_values_ptr,
+        unsigned long *contribution_counter) {
+    const long i_middle = static_cast<long>(ni / 2);
+    const long j_middle = static_cast<long>(nj / 2);
+    const long k_middle = static_cast<long>(nk / 2);
+
+    const long i_lo = ((thread_number >> 0) & 1) ? 0 : (i_middle + 1);
+    const long i_hi = ((thread_number >> 0) & 1) ? i_middle : (static_cast<long>(ni) - 1);
+
+    const long j_lo = ((thread_number >> 1) & 1) ? 0 : (j_middle + 1);
+    const long j_hi = ((thread_number >> 1) & 1) ? j_middle : (static_cast<long>(nj) - 1);
+
+    const long k_lo = ((thread_number >> 2) & 1) ? 0 : (k_middle + 1);
+    const long k_hi = ((thread_number >> 2) & 1) ? k_middle : (static_cast<long>(nk) - 1);
+
+    scatter_region(
+            i_lo, i_hi, j_lo, j_hi, k_lo, k_hi,
+            ni, nj, nk, nearest_grid, interp_values_ptr, contribution_counter);
 }
 
 
@@ -168,7 +250,7 @@ static PyObject* cnaturalneighbor_griddata(PyObject* self, PyObject* args) {
 
     double* interp_values_ptr = (double*)PyArray_GETPTR1(interp_values, 0);
 
-    kdtree::kdtree<double> *tree = new kdtree::kdtree<double>();
+    kdtree::kdtree<double> tree;
     for (std::size_t i = 0; i < num_known_points; i++) {
         Point p {
             *(double*)PyArray_GETPTR2(known_points_ijk, i, 0),
@@ -176,42 +258,59 @@ static PyObject* cnaturalneighbor_griddata(PyObject* self, PyObject* args) {
             *(double*)PyArray_GETPTR2(known_points_ijk, i, 2)
         };
         double v {*(double*)PyArray_GETPTR1(known_values, i)};
-        tree->add(p, v);
+        tree.add(p, v);
     }
-    tree->build();
+    tree.build();
 
-    auto contribution_counter = new unsigned long[ni*nj*nk]();
+    const std::size_t total_voxels = ni * nj * nk;
+    std::vector<unsigned long> contribution_counter(total_voxels, 0);
+    std::vector<VoxelNearest> nearest_grid(total_voxels);
 
-    std::vector<std::thread> threads;
-    std::size_t num_threads = 8;  // you can't change this at the moment!
-    for (std::size_t thread_number = 0; thread_number < num_threads; thread_number++) {
-        threads.push_back(std::thread(&inner_loop,
-                thread_number,
-                ni,
-                nj,
-                nk,
-                tree,
-                interp_values_ptr,
-                contribution_counter));
-    }
+    const std::size_t num_threads = 8;
+    if (total_voxels <= 4096) {
+        compute_nearest_slice(0, ni, nj, nk, &tree, nearest_grid.data());
+        scatter_region(
+                0, static_cast<long>(ni) - 1,
+                0, static_cast<long>(nj) - 1,
+                0, static_cast<long>(nk) - 1,
+                ni, nj, nk, nearest_grid.data(),
+                interp_values_ptr, contribution_counter.data());
+    } else {
+        std::vector<std::thread> threads;
+        threads.reserve(num_threads);
+        const std::size_t active_nearest_threads = std::min(num_threads, ni);
+        for (std::size_t t = 0; t < active_nearest_threads; ++t) {
+            const std::size_t i_begin = (ni * t) / active_nearest_threads;
+            const std::size_t i_end = (ni * (t + 1)) / active_nearest_threads;
+            threads.push_back(std::thread(
+                    &compute_nearest_slice,
+                    i_begin, i_end, nj, nk, &tree, nearest_grid.data()));
+        }
+        for (auto& th : threads) {
+            th.join();
+        }
 
-    for (auto& th : threads) {
-        th.join();
-    }
-
-    for (std::size_t i = 0; i < ni; i++) {
-        for (std::size_t j = 0; j < nj; j++) {
-            for (std::size_t k = 0; k < nk; k++) {
-                auto indice = nj*nk*i + nk*j + k;
-                if (contribution_counter[indice] != 0) {
-                    interp_values_ptr[indice] /= contribution_counter[indice];
-                }
-            }
+        threads.clear();
+        for (std::size_t thread_number = 0; thread_number < num_threads; thread_number++) {
+            threads.push_back(std::thread(&inner_loop,
+                    static_cast<int>(thread_number),
+                    ni,
+                    nj,
+                    nk,
+                    nearest_grid.data(),
+                    interp_values_ptr,
+                    contribution_counter.data()));
+        }
+        for (auto& th : threads) {
+            th.join();
         }
     }
 
-    delete[] contribution_counter;
-    delete tree;
+    for (std::size_t idx = 0; idx < total_voxels; ++idx) {
+        if (contribution_counter[idx] != 0) {
+            interp_values_ptr[idx] /= static_cast<double>(contribution_counter[idx]);
+        }
+    }
 
     Py_RETURN_NONE;
 }

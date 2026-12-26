@@ -1,11 +1,10 @@
 #ifndef KDTREE_H_
 #define KDTREE_H_
 
-#include <memory>
-#include <limits>
-#include <queue>
 #include <algorithm>
-#include <functional>
+#include <exception>
+#include <limits>
+#include <vector>
 
 #include "geometry.h"
 
@@ -24,115 +23,141 @@ public:
     virtual ~kdtree() {}
 
     void add(Point point, Data data) {
-        node_ptr node = std::make_shared<kdnode>(point, data);
-        m_nodes.push_back(node);
+        m_items.push_back(InputItem(point, data));
     }
 
     void build() {
-        if (!m_nodes.empty()) {
-            m_root = build(m_nodes, 0);
+        m_tree.clear();
+        if (!m_items.empty()) {
+            m_tree.reserve(m_items.size());
+            build_range(0, m_items.size(), 0);
         }
     }
 
     QueryResult nearest_iterative(const Point &query) const {
-        if (m_root == nullptr) {
+        if (m_tree.empty()) {
             throw std::exception {};
         }
-        QueryResult best {m_root->data, std::numeric_limits<double>::max()};
-        double num_contributions = 1;
 
-        MinPriorityQueue pq {};
-        pq.push(DistanceTuple(0, m_root));
-        while (!pq.empty()) {
-            DistanceTuple current = pq.top();
-            if (current.distance > best.distance) {
+        double best_dist = std::numeric_limits<double>::infinity();
+        double value_sum = 0.0;
+        std::size_t num_contributions = 0;
+
+        struct StackEntry {
+            double dist_sq;
+            int node_idx;
+        };
+
+        // Fixed stack covers balanced trees up to 2^128 nodes without heap allocation.
+        StackEntry fixed_stack[128];
+        std::size_t sp = 0;
+        std::vector<StackEntry> overflow_stack;
+
+        int cur_idx = 0;
+        for (;;) {
+            while (cur_idx >= 0) {
+                const FlatNode &node = m_tree[static_cast<std::size_t>(cur_idx)];
+                const double d = query.comparable_distance(node.split);
+                if (d < best_dist || num_contributions == 0) {
+                    best_dist = d;
+                    value_sum = node.data;
+                    num_contributions = 1;
+                } else if (d == best_dist) {
+                    value_sum += node.data;
+                    ++num_contributions;
+                }
+
+                const double dx = query[node.axis] - node.split[node.axis];
+                const int near_idx = (dx <= 0.0) ? node.left : node.right;
+                const int far_idx = (dx <= 0.0) ? node.right : node.left;
+
+                if (far_idx >= 0) {
+                    const double dx2 = dx * dx;
+                    if (dx2 <= best_dist) {
+                        if (sp < 128) {
+                            fixed_stack[sp++] = StackEntry {dx2, far_idx};
+                        } else {
+                            overflow_stack.push_back(StackEntry {dx2, far_idx});
+                        }
+                    }
+                }
+                cur_idx = near_idx;
+            }
+
+            if (!overflow_stack.empty()) {
+                StackEntry top = overflow_stack.back();
+                overflow_stack.pop_back();
+                if (top.dist_sq <= best_dist) {
+                    cur_idx = top.node_idx;
+                }
+            } else if (sp > 0) {
+                StackEntry top = fixed_stack[--sp];
+                if (top.dist_sq <= best_dist) {
+                    cur_idx = top.node_idx;
+                }
+            } else {
                 break;
             }
-            pq.pop();
-
-            node_ptr currentNode = current.node;
-            Point splitPoint = currentNode->split;
-            double d = query.comparable_distance(splitPoint);
-            double dx = query[currentNode->axis] - splitPoint[currentNode->axis];
-            if (d < best.distance) {
-                num_contributions = 1;
-                best.value = currentNode->data;
-                best.distance = d;
-            } else if (d == best.distance) {
-                num_contributions++;
-                best.value = best.value*(num_contributions - 1)/num_contributions +
-                        currentNode->data/num_contributions;
-            }
-            node_ptr near = dx <= 0 ? currentNode->left : currentNode->right;
-            node_ptr far = dx <= 0 ? currentNode->right : currentNode->left;
-            if (far) {
-                pq.push(DistanceTuple(dx * dx, far));
-            }
-            if (near) {
-                pq.push(DistanceTuple(0, near));
-            }
         }
-        return best;
+
+        const double best_val = (num_contributions == 1)
+                ? value_sum
+                : value_sum / static_cast<double>(num_contributions);
+        return QueryResult {best_val, best_dist};
     }
 
 private:
-    struct kdnode {
-        std::shared_ptr<kdnode> left;
-        std::shared_ptr<kdnode> right;
+    struct InputItem {
+        Point split;
+        Data data;
+        InputItem(const Point &g, const Data &d) : split(g), data(d) {}
+    };
+
+    struct FlatNode {
+        Point split;
+        Data data;
+        int left;
+        int right;
         int axis;
-        const Point split;
-        const Data data;
-
-        kdnode(const Point g, const Data d) : axis{0}, split{g}, data{d} {}
-    };
-    typedef std::shared_ptr<kdnode> node_ptr;
-    typedef std::vector<node_ptr> Nodes;
-
-    struct DistanceTuple {
-        double distance;
-        node_ptr node;
-        DistanceTuple(double d, const node_ptr &n) : distance{d}, node{n} {}
     };
 
-    struct SmallestOnTop {
-        bool operator()(const DistanceTuple &a, const DistanceTuple &b) const {
-            return a.distance > b.distance;
+    struct SortByAxis {
+        explicit SortByAxis(int dim) : m_dimension(dim) {}
+        bool operator()(const InputItem &lhs, const InputItem &rhs) const {
+            return lhs.split[m_dimension] < rhs.split[m_dimension];
         }
-    };
-    typedef std::priority_queue<DistanceTuple, std::vector<DistanceTuple>, SmallestOnTop> MinPriorityQueue;
-
-    template<typename NODE_TYPE>
-    struct Sort : std::binary_function<NODE_TYPE, NODE_TYPE, bool> {
-        Sort(std::size_t dim) : m_dimension(dim) {}
-        bool operator()(const NODE_TYPE &lhs, const NODE_TYPE &rhs) const {
-            Point lhsPoint = lhs->split;
-            Point rhsPoint = rhs->split;
-            return lhsPoint[m_dimension] - rhsPoint[m_dimension] < 0;
-        }
-        std::size_t m_dimension;
+        int m_dimension;
     };
 
-    Nodes m_nodes;
-    node_ptr m_root;
+    std::vector<InputItem> m_items;
+    std::vector<FlatNode> m_tree;
 
-    node_ptr build(Nodes &nodes, int depth) {
-        if (nodes.empty()) {
-            return nullptr;
+    int build_range(std::size_t begin, std::size_t end, int depth) {
+        if (begin >= end) {
+            return -1;
         }
-        //int axis = depth % geometry::dimension<Point>();
-        int axis = depth % 3;  // TODO: generalize over dimensions
-        size_t median = nodes.size() / 2;
-        std::nth_element(nodes.begin(), nodes.begin() + median, nodes.end(), Sort<node_ptr>(axis));
+        const int axis = depth % 3;  // TODO: generalize over dimensions
+        const std::size_t median = begin + (end - begin) / 2;
+        std::nth_element(
+                m_items.begin() + static_cast<std::ptrdiff_t>(begin),
+                m_items.begin() + static_cast<std::ptrdiff_t>(median),
+                m_items.begin() + static_cast<std::ptrdiff_t>(end),
+                SortByAxis(axis));
 
-        Nodes left {nodes.begin(), nodes.begin() + median};
-        Nodes right {nodes.begin() + median + 1, nodes.end()};
+        const int my_idx = static_cast<int>(m_tree.size());
+        m_tree.push_back(FlatNode {
+            m_items[median].split,
+            m_items[median].data,
+            -1,
+            -1,
+            axis
+        });
 
-        node_ptr node = nodes.at(median);
-        node->axis = axis;
-        node->left = build(left, depth + 1);
-        node->right = build(right, depth + 1);
-
-        return node;
+        const int left_idx = build_range(begin, median, depth + 1);
+        const int right_idx = build_range(median + 1, end, depth + 1);
+        m_tree[static_cast<std::size_t>(my_idx)].left = left_idx;
+        m_tree[static_cast<std::size_t>(my_idx)].right = right_idx;
+        return my_idx;
     }
 };
 

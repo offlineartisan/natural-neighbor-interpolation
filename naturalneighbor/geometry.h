@@ -26,7 +26,8 @@ public:
     const CoordinateType comparable_distance(Point<CoordinateType, DimensionCount> const& p) const {
         CoordinateType result = 0;
         for (std::size_t i = 0; i < DimensionCount; i++) {
-            result += (values[i] - p.values[i])*(values[i] - p.values[i]);
+            const CoordinateType diff = values[i] - p.values[i];
+            result += diff * diff;
         }
         return result;
     }
